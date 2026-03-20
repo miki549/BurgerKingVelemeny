@@ -66,8 +66,73 @@ async function fillSurvey(dateInputStr, timeStr, restaurantCode = '20164') {
     let couponCode = null;
     
     while (!isFinished) {
-        await page.waitForTimeout(1500); // Wait for page to fully load next questions
+        await page.waitForTimeout(1000); // Initial wait
         
+        let groupsInfo = {};
+        
+        // Retry loop to ensure AJAX/React has finished rendering the inputs
+        // This prevents the script from thinking the page is empty and clicking Next prematurely
+        for (let attempt = 0; attempt < 6; attempt++) {
+            groupsInfo = await page.evaluate(() => {
+                const isVisible = (elem) => {
+                    if (elem.offsetWidth > 0 || elem.offsetHeight > 0) return true;
+                    const label = document.querySelector(`label[for="${elem.id}"]`);
+                    if (label && (label.offsetWidth > 0 || label.offsetHeight > 0)) return true;
+                    const parent = elem.closest('td, th, li, div.MultipleAnswer, div.SingleAnswer');
+                    if (parent && (parent.offsetWidth > 0 || parent.offsetHeight > 0)) return true;
+                    return false;
+                };
+
+                const inputs = Array.from(document.querySelectorAll('input[type="radio"], input[type="checkbox"]')).filter(isVisible);
+                const groups = {};
+                
+                inputs.forEach(el => {
+                    // For checkboxes, name might be array-like e.g. QR~QID10~1, but we can group by base name
+                    let gName = el.name;
+                    if (el.type === 'checkbox') {
+                        gName = el.name.split('~').slice(0, 2).join('~');
+                    }
+                    if (!groups[gName]) groups[gName] = [];
+                    
+                    const getLabelText = (input) => {
+                        let text = '';
+                        const labelId = input.getAttribute('aria-labelledby');
+                        if (labelId) {
+                            const labels = labelId.split(' ').map(id => {
+                                const l = document.getElementById(id);
+                                return l ? l.innerText : '';
+                            });
+                            text = labels.join(' ');
+                        }
+                        if (!text) {
+                            const label = document.querySelector(`label[for="${input.id}"]`);
+                            if (label) text = label.innerText;
+                            else {
+                                const parentLabel = input.closest('label');
+                                if (parentLabel) text = parentLabel.innerText;
+                                else {
+                                    const container = input.closest('td, th, span, div.MultipleAnswer, div.SingleAnswer');
+                                    if (container) text = container.innerText;
+                                }
+                            }
+                        }
+                        return text.replace(/\s+/g, ' ').trim();
+                    };
+
+                    groups[gName].push({
+                        id: el.id,
+                        type: el.type,
+                        checked: el.checked,
+                        text: getLabelText(el)
+                    });
+                });
+                return groups;
+            });
+            
+            if (Object.keys(groupsInfo).length > 0) break; // Found inputs, page is ready!
+            await page.waitForTimeout(500); // Wait a bit and try again
+        }
+
         const pageText = await page.evaluate(() => document.body.innerText);
         
         // Check for Validation code
@@ -136,7 +201,16 @@ async function fillSurvey(dateInputStr, timeStr, restaurantCode = '20164') {
                     return text.replace(/\s+/g, ' ').trim();
                 };
 
-                const inputs = Array.from(document.querySelectorAll('input[type="radio"], input[type="checkbox"]'));
+                const isVisible = (elem) => {
+                    if (elem.offsetWidth > 0 || elem.offsetHeight > 0) return true;
+                    const label = document.querySelector(`label[for="${elem.id}"]`);
+                    if (label && (label.offsetWidth > 0 || label.offsetHeight > 0)) return true;
+                    const parent = elem.closest('td, th, li, div.MultipleAnswer, div.SingleAnswer');
+                    if (parent && (parent.offsetWidth > 0 || parent.offsetHeight > 0)) return true;
+                    return false;
+                };
+
+                const inputs = Array.from(document.querySelectorAll('input[type="radio"], input[type="checkbox"]')).filter(isVisible);
                 const groups = {};
                 
                 inputs.forEach(el => {
@@ -157,18 +231,18 @@ async function fillSurvey(dateInputStr, timeStr, restaurantCode = '20164') {
             });
 
             const preferredAnswers = [
-                "BURGER KING® mobil app",
-                "Kasszapultnál",
-                "Nagyon elégedett",
-                "Nagyon valószínű",
-                "CRISPY CHICKEN®",
-                "Nem rendeltem",
-                "Csak magamnak",
+                "mobil app",
+                "kasszapult",
+                "nagyon elégedett",
+                "nagyon valószínű",
+                "crispy chicken",
+                "nem rendeltem",
+                "csak magamnak",
                 "2 alkalommal",
-                "Egyéb ok",
-                "BURGER KING®",
-                "Nem kívánok válaszolni",
-                "Nem"
+                "egyéb ok",
+                "burger king",
+                "nem kívánok",
+                "nem"
             ];
 
             for (const name in groupsInfo) {
@@ -203,14 +277,29 @@ async function fillSurvey(dateInputStr, timeStr, restaurantCode = '20164') {
                         if (!input) return;
                         
                         let targetToClick = document.querySelector(`label[for="${selId}"]`);
+                        
                         if (!targetToClick) targetToClick = input.closest('label');
-                        if (!targetToClick) targetToClick = input.nextElementSibling; // Sometimes label is next to it
-                        if (!targetToClick) targetToClick = input.closest('td, th, div.MultipleAnswer, div.SingleAnswer');
+                        
+                        if (!targetToClick) {
+                            const nextEl = input.nextElementSibling;
+                            if (nextEl && (nextEl.tagName === 'LABEL' || nextEl.tagName === 'SPAN')) {
+                                targetToClick = nextEl;
+                            }
+                        }
+                        
+                        if (!targetToClick) {
+                            const parentTd = input.closest('td, th, li');
+                            // Ensure it's a dedicated container for this input
+                            if (parentTd && parentTd.querySelectorAll('input').length === 1) {
+                                targetToClick = parentTd;
+                            }
+                        }
+                        
                         if (!targetToClick) targetToClick = input;
                         
                         targetToClick.click();
-                        input.checked = true;
-                        input.dispatchEvent(new Event('change', { bubbles: true }));
+                        // Let Qualtrics internal JS handle the click. Forcing input.checked here 
+                        // might interfere with React state if it's already handling the click on the label.
                     }, selectedId).catch(() => {});
                 }
             }
@@ -220,6 +309,10 @@ async function fillSurvey(dateInputStr, timeStr, restaurantCode = '20164') {
         } catch (e) {
             console.error("Error while answering questions:", e.message);
         }
+        
+        // Wait a tiny bit for the clicks to register in the website's internal state
+        // Qualtrics uses React which might take a few milliseconds to update before validation
+        await page.waitForTimeout(800);
         
         // Move to next page
         await page.click('#NextButton');
